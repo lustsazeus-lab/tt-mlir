@@ -187,13 +187,11 @@ identifyQKVRoles(SmallVector<SliceReshapeMatch> &matches) {
   for (auto &m : matches) {
     auto role = findQKVRole(m.reshapeOp.getResult());
     if (!role) {
-      llvm::outs() << "No role found for match\n";
       return std::nullopt;
     }
 
     uint8_t bit = 1u << static_cast<uint8_t>(*role);
     if (seenMask & bit) {
-      llvm::outs() << "Role already seen\n";
       return std::nullopt;
     }
     seenMask |= bit;
@@ -253,6 +251,9 @@ ConcatOp getConcatOp(Value matmulRHS) {
 
 // Reorder concat inputs to match Q, K, V order based on head roles.
 // Heads are sorted by slice position, so head index == concat input index.
+// Reorder concat inputs so the first 3 (QKV) are in Q, K, V order.
+// Any additional inputs (e.g. fc1 from shared-LHS fusion) are preserved
+// after the QKV inputs.
 void reorderConcatInputs(mlir::PatternRewriter &rewriter, ConcatOp concatOp,
                          const SmallVector<QKVHead> &heads) {
   auto inputs = concatOp.getInputs();
@@ -269,6 +270,10 @@ void reorderConcatInputs(mlir::PatternRewriter &rewriter, ConcatOp concatOp,
       reorderedInputs[2] = inputs[i];
       break;
     }
+  }
+  // Append any non-QKV inputs (e.g. fc1) after the reordered QKV inputs.
+  for (size_t i = heads.size(); i < inputs.size(); ++i) {
+    reorderedInputs.push_back(inputs[i]);
   }
   rewriter.modifyOpInPlace(
       concatOp, [&]() { concatOp.getInputsMutable().assign(reorderedInputs); });
@@ -294,7 +299,7 @@ matchSliceReshapeChains(MatMulOpType matmulOp) {
     auto reshapeOp =
         dyn_cast<ReshapeOp>(*sliceOp.getResult().getUsers().begin());
     if (!reshapeOp || reshapeOp.getType().getShape().size() != 4) {
-      return std::nullopt;
+      continue;
     }
 
     PermuteOp permuteOp = nullptr;
@@ -354,16 +359,15 @@ bool validateSliceCoverage(MatMulOpType matmulOp,
     return bounds[a].first < bounds[b].first;
   });
 
-  // Validate contiguous coverage of the full dimension.
+  // Validate contiguous coverage starting from 0. The slices don't need to
+  // cover the full dimension — the matmul may have additional non-QKV slice
+  // users (e.g. fc1 fused via shared-LHS).
   int64_t prevEnd = 0;
   for (size_t i : indices) {
     if (bounds[i].first != prevEnd) {
       return false;
     }
     prevEnd = bounds[i].second;
-  }
-  if (prevEnd != matmulShape[*sliceDim]) {
-    return false;
   }
 
   // Apply the sorted order.
@@ -436,13 +440,38 @@ mlir::LogicalResult createFusedOp(mlir::PatternRewriter &rewriter,
   auto qFinalShape = q.match.getFinalType().getShape();
   int64_t batchSize = qFinalShape[O_BATCH];
   int64_t seqLen = q.seqLen();
-  int64_t totalHiddenSize = matmulOp.getType().getShape().back();
+  int64_t matmulHiddenSize = matmulOp.getType().getShape().back();
+  int64_t qkvHiddenSize = q.numHeads() * q.headDim() +
+                          k.numHeads() * k.headDim() +
+                          v.numHeads() * v.headDim();
 
   bool isGQA = (q.numHeads() != k.numHeads());
 
   rewriter.setInsertionPointAfter(matmulOp);
 
-  SmallVector<int64_t> inputReshapeShape = {batchSize, seqLen, totalHiddenSize};
+  // If the matmul output contains more than just QKV (e.g. fc1 fused via
+  // shared-LHS), insert a slice to extract only the QKV portion.
+  Value splitInput = matmulOp.getResult();
+  if (qkvHiddenSize != matmulHiddenSize) {
+    auto matmulShape = matmulOp.getType().getShape();
+    SmallVector<int32_t> begins(matmulShape.size(), 0);
+    SmallVector<int32_t> ends(matmulShape.begin(), matmulShape.end());
+    SmallVector<int32_t> step(matmulShape.size(), 1);
+    ends.back() = static_cast<int32_t>(qkvHiddenSize);
+
+    SmallVector<int64_t> sliceShape(matmulShape);
+    sliceShape.back() = qkvHiddenSize;
+    RankedTensorType sliceTy =
+        utils::RankedTensorTypeFactory::create(matmulOp.getType(), sliceShape);
+
+    auto sliceOp = rewriter.create<SliceStaticOp>(
+        matmulOp.getLoc(), sliceTy, splitInput,
+        rewriter.getI32ArrayAttr(begins), rewriter.getI32ArrayAttr(ends),
+        rewriter.getI32ArrayAttr(step));
+    splitInput = sliceOp.getResult();
+  }
+
+  SmallVector<int64_t> inputReshapeShape = {batchSize, seqLen, qkvHiddenSize};
   SmallVector<int32_t> inputReshapeShapeI32(inputReshapeShape.begin(),
                                             inputReshapeShape.end());
 
@@ -450,7 +479,7 @@ mlir::LogicalResult createFusedOp(mlir::PatternRewriter &rewriter,
       matmulOp.getType(), inputReshapeShape);
 
   auto inputReshape = rewriter.create<ReshapeOp>(
-      matmulOp.getLoc(), reshapeInputTy, matmulOp.getResult(),
+      matmulOp.getLoc(), reshapeInputTy, splitInput,
       rewriter.getI32ArrayAttr(inputReshapeShapeI32), MemoryConfigAttr());
 
   auto splitOp = rewriter.create<SplitQueryKeyValueAndSplitHeadsOp>(
@@ -504,34 +533,28 @@ SplitQueryKeyValueAndSplitHeadsFusing<MatMulOpType>::matchAndRewrite(
   std::optional<SmallVector<SliceReshapeMatch>> matches =
       matchSliceReshapeChains(matmulOp);
   if (!matches || matches->size() != 3) {
-    llvm::outs() << "No matches found\n";
     return mlir::failure();
   }
 
-  // Validate slices are contiguous and cover the full hidden dim.
+  // Validate slices are contiguous.
   if (!validateSliceCoverage(matmulOp, *matches)) {
-    llvm::outs() << "Slice coverage validation failed\n";
     return mlir::failure();
   }
 
   // Validate each reshape is a valid dimension split.
   if (!validateReshapeLayouts(*matches)) {
-    llvm::outs() << "Reshape layout validation failed\n";
     return mlir::failure();
   }
 
   // Get concat from matmul RHS.
   ConcatOp concatOp = getConcatOp(matmulOp.getB());
   if (!concatOp) {
-    llvm::outs() << "No concat op found\n";
     return mlir::failure();
   }
 
   // Identify Q/K/V roles by tracing forward to SDPA ops.
-  matmulOp.dump();
   std::optional<SmallVector<QKVHead>> heads = identifyQKVRoles(*matches);
   if (!heads) {
-    llvm::outs() << "No heads found\n";
     return mlir::failure();
   }
 
@@ -540,7 +563,6 @@ SplitQueryKeyValueAndSplitHeadsFusing<MatMulOpType>::matchAndRewrite(
   QKVHead *k = findByRole(*heads, QKVRole::Key);
   QKVHead *v = findByRole(*heads, QKVRole::Value);
   if (!q || !k || !v || !validateQKVDimensions(*q, *k, *v)) {
-    llvm::outs() << "Q/K/V dimension validation failed\n";
     return mlir::failure();
   }
 
