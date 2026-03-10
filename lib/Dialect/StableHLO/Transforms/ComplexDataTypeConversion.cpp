@@ -21,12 +21,6 @@ namespace mlir::tt::stablehlo {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Transpose helpers
-// ---------------------------------------------------------------------------
-
-// Move the trailing dim to the front: [..., 2] → [2, ...]
-// perm = [rank-1, 0, 1, ..., rank-2]
 static Value transposeTrailingToLeading(Location loc, Value input,
                                         OpBuilder &builder) {
   auto type = mlir::cast<RankedTensorType>(input.getType());
@@ -51,8 +45,6 @@ static Value transposeTrailingToLeading(Location loc, Value input,
       .getResult();
 }
 
-// Move the leading dim to the trailing: [2, ...] → [..., 2]
-// perm = [1, 2, ..., rank-1, 0]
 static Value transposeLeadingToTrailing(Location loc, Value input,
                                         OpBuilder &builder) {
   auto type = mlir::cast<RankedTensorType>(input.getType());
@@ -77,14 +69,6 @@ static Value transposeLeadingToTrailing(Location loc, Value input,
       .getResult();
 }
 
-// ---------------------------------------------------------------------------
-// Conversion patterns
-// ---------------------------------------------------------------------------
-
-// stablehlo.complex(real, imag):
-//   1. Unsqueeze real and imag by prepending a size-1 dim → [1, ...]
-//   2. Concatenate along dim 0                          → [2, ...]
-//   3. Transpose dim 0 to trailing                      → [..., 2]
 struct StablehloComplexToDecomposedPattern
     : public OpConversionPattern<mlir::stablehlo::ComplexOp> {
   using OpConversionPattern<mlir::stablehlo::ComplexOp>::OpConversionPattern;
@@ -95,7 +79,6 @@ struct StablehloComplexToDecomposedPattern
     Location loc = op.getLoc();
     auto lhsType = mlir::cast<RankedTensorType>(adaptor.getLhs().getType());
 
-    // Step 1: unsqueeze by prepending dim of size 1 → [1, d0, d1, ...]
     SmallVector<int64_t> unsqueezedShape;
     unsqueezedShape.push_back(1);
     for (auto d : lhsType.getShape()) {
@@ -108,7 +91,6 @@ struct StablehloComplexToDecomposedPattern
     auto reshapedRhs = rewriter.create<mlir::stablehlo::ReshapeOp>(
         loc, unsqueezedType, adaptor.getRhs());
 
-    // Step 2: concatenate along dim 0 → [2, d0, d1, ...]
     SmallVector<int64_t> concatShape;
     concatShape.push_back(2);
     for (auto d : lhsType.getShape()) {
@@ -121,7 +103,6 @@ struct StablehloComplexToDecomposedPattern
         ValueRange{reshapedLhs.getResult(), reshapedRhs.getResult()},
         /*dimension=*/0);
 
-    // Step 3: transpose dim 0 to trailing → [d0, d1, ..., 2]
     auto transposed =
         transposeLeadingToTrailing(loc, concatOp.getResult(), rewriter);
     rewriter.replaceOp(op, transposed);
@@ -129,11 +110,6 @@ struct StablehloComplexToDecomposedPattern
   }
 };
 
-// stablehlo.real/imag(operand: tensor<...x2xfN>):
-//   1. Transpose trailing dim to front for tilize/ untilize performance → [2,
-//   ...]
-//   2. Slice dim 0 at [Offset, Offset+1) → [1, ...]
-//   3. Reshape to squeeze the size-1    → [...]
 template <typename OpTy>
 struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
   using OpConversionPattern<OpTy>::OpConversionPattern;
@@ -147,14 +123,12 @@ struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
 
-    // Step 1: transpose [..., 2] → [2, ...]
     auto transposed =
         transposeTrailingToLeading(loc, adaptor.getOperand(), rewriter);
     auto transposedType = mlir::cast<RankedTensorType>(transposed.getType());
     int64_t rank = transposedType.getRank();
     auto transposedShape = transposedType.getShape();
 
-    // Step 2: slice dim 0 at [Offset, Offset+1)
     SmallVector<int64_t> begins(rank, 0),
         ends(transposedShape.begin(), transposedShape.end()), steps(rank, 1);
     begins[0] = Offset;
@@ -168,7 +142,6 @@ struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
         rewriter.getDenseI64ArrayAttr(ends),
         rewriter.getDenseI64ArrayAttr(steps));
 
-    // Step 3: squeeze size-1 leading dim away → [...]
     auto resultType = mlir::cast<RankedTensorType>(
         this->getTypeConverter()->convertType(op.getResult().getType()));
     rewriter.replaceOpWithNewOp<mlir::stablehlo::ReshapeOp>(
@@ -207,7 +180,6 @@ struct ComplexTypeConversionPattern : public OpConversionPattern<OpTy> {
       rewriter.replaceOpWithNewOp<OpTy>(op, newResultType, adaptor.getOperand(),
                                         rewriter.getDenseI64ArrayAttr(newDims));
     } else if constexpr (std::is_same_v<OpTy, mlir::stablehlo::ReshapeOp>) {
-      // ReshapeOp: pure type swap
       rewriter.replaceOpWithNewOp<OpTy>(op, newResultType,
                                         adaptor.getOperand());
     } else {
@@ -244,9 +216,7 @@ struct StableHLOComplexDataTypeConversionPass
                         mlir::stablehlo::ImagOp>();
 
     TypeConverter typeConverter;
-    // All types map 1:1.
     typeConverter.addConversion([](Type type) { return type; });
-    // tensor<...xcomplex<fN>> → tensor<...x2xfN>: append trailing dim of 2.
     typeConverter.addConversion(
         [](RankedTensorType type) -> std::optional<Type> {
           auto complexTy =
