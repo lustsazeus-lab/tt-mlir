@@ -19,8 +19,29 @@ namespace mlir::tt::stablehlo {
 #define GEN_PASS_DEF_STABLEHLOCOMPLEXDATATYPECONVERSIONPASS
 #include "ttmlir/Dialect/StableHLO/Transforms/Passes.h.inc"
 
-namespace {
+//===----------------------------------------------------------------------===//
+// ComplexDataTypeConversion overview
+//===----------------------------------------------------------------------===//
+// Runs after `stablehlo-complex-math-expander` (real-domain elementwise ops).
+//
+//  (1) Unpack complex dtypes — append trailing dim of 2: [re0, im0, re1, ...]
+//        tensor<4xcomplex<f32>>    -->  tensor<4x2xf32>
+//        tensor<3x4xcomplex<f32>>  -->  tensor<3x4x2xf32>
+//      Affected: func args/returns, constants, reshape, broadcast_in_dim.
+//
+//  (2) Decompose complex/real/imag --> slice/concat/reshape.
+//      Trailing dim of 2 is not tile-divisible; decompositions transiently
+//      move it to the leading position before operating on it.
+//
+//===----------------------------------------------------------------------===//
 
+namespace {
+// ---------------------------------------------------------------------------
+// Transpose helpers
+// ---------------------------------------------------------------------------
+
+// Moves the trailing dimension to the front:
+//   tensor<d0 x d1 x ... x dN>  -->  tensor<dN x d0 x d1 x ... x d(N-1)>
 static Value transposeTrailingToLeading(Location loc, Value input,
                                         OpBuilder &builder) {
   auto type = mlir::cast<RankedTensorType>(input.getType());
@@ -44,6 +65,9 @@ static Value transposeTrailingToLeading(Location loc, Value input,
                                             builder.getDenseI64ArrayAttr(perm))
       .getResult();
 }
+
+// Moves the leading dimension to the back:
+//   tensor<d0 x d1 x ... x dN>  -->  tensor<d1 x d2 x ... x dN x d0>
 
 static Value transposeLeadingToTrailing(Location loc, Value input,
                                         OpBuilder &builder) {
@@ -69,6 +93,22 @@ static Value transposeLeadingToTrailing(Location loc, Value input,
       .getResult();
 }
 
+// Decomposes complex(re, im) -> tensor<...x2xf32>:
+//
+//   re: tensor<d0x...xdN>    im: tensor<d0x...xdN>
+//       |                            |
+//    reshape                      reshape
+//       |                            |
+//   tensor<1xd0x...xdN>      tensor<1xd0x...xdN>
+//       \                           /
+//              concatenate(dim=0)
+//                     |
+//          tensor<2xd0x...xdN>   <- [re_slice, im_slice, ...]
+//                     |
+//           transposeLeadingToTrailing
+//                     |
+//          tensor<d0x...xdNx2>   <- unpacked complex layout
+//
 struct StablehloComplexToDecomposedPattern
     : public OpConversionPattern<mlir::stablehlo::ComplexOp> {
   using OpConversionPattern<mlir::stablehlo::ComplexOp>::OpConversionPattern;
@@ -110,6 +150,22 @@ struct StablehloComplexToDecomposedPattern
   }
 };
 
+// Decomposes real(x) / imag(x) -> tensor<...xf32>:
+//
+//   tensor<d0x...xdNx2>   <- unpacked complex layout
+//          |
+//   transposeTrailingToLeading
+//          |
+//   tensor<2xd0x...xdN>
+//          |
+//   slice(dim=0, offset=0 or 1, len=1)   <- 0=real, 1=imag
+//          |
+//   tensor<1xd0x...xdN>
+//          |
+//       reshape
+//          |
+//   tensor<d0x...xdN>     <- extracted component
+//
 template <typename OpTy>
 struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
   using OpConversionPattern<OpTy>::OpConversionPattern;
@@ -150,6 +206,12 @@ struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
   }
 };
 
+// Rewrites ops that produce complex-typed tensors to operate on the equivalent
+// unpacked real representation (trailing dim of size 2). Supported ops:
+//   - ConstantOp:        flattens complex<APFloat> values to [re, im, re, im,
+//   ...]
+//   - BroadcastInDimOp:  appends the new trailing dim to broadcast_dimensions
+//   - ReshapeOp:         forwards to the converted result type unchanged
 template <typename OpTy>
 struct ComplexTypeConversionPattern : public OpConversionPattern<OpTy> {
   using OpConversionPattern<OpTy>::OpConversionPattern;
