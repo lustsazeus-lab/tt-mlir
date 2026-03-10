@@ -81,8 +81,8 @@ static Value transposeLeadingToTrailing(Location loc, Value input,
 // Conversion patterns
 // ---------------------------------------------------------------------------
 
-// stablehlo.complex(lhs, rhs):
-//   1. Unsqueeze lhs and rhs by prepending a size-1 dim → [1, ...]
+// stablehlo.complex(real, imag):
+//   1. Unsqueeze real and imag by prepending a size-1 dim → [1, ...]
 //   2. Concatenate along dim 0                          → [2, ...]
 //   3. Transpose dim 0 to trailing                      → [..., 2]
 struct StablehloComplexToDecomposedPattern
@@ -177,142 +177,43 @@ struct StablehloRealImagToDecomposedPattern : public OpConversionPattern<OpTy> {
   }
 };
 
-// DenseElementsAttr stores complex values as interleaved (real, imag) pairs in
-// row-major order, which already matches the [..., 2] trailing layout.
-struct ConstantComplexConversionPattern
-    : public OpConversionPattern<mlir::stablehlo::ConstantOp> {
-  using OpConversionPattern<mlir::stablehlo::ConstantOp>::OpConversionPattern;
+template <typename OpTy>
+struct ComplexTypeConversionPattern : public OpConversionPattern<OpTy> {
+  using OpConversionPattern<OpTy>::OpConversionPattern;
 
   LogicalResult
-  matchAndRewrite(mlir::stablehlo::ConstantOp op, OpAdaptor adaptor,
+  matchAndRewrite(OpTy op,
+                  typename OpConversionPattern<OpTy>::OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto resultType = mlir::cast<RankedTensorType>(op.getResult().getType());
-    if (!mlir::isa<mlir::ComplexType>(resultType.getElementType())) {
-      return rewriter.notifyMatchFailure(op, "not a complex element type");
-    }
-
-    auto newType = mlir::cast<RankedTensorType>(
-        getTypeConverter()->convertType(resultType));
-    auto denseAttr = mlir::cast<DenseElementsAttr>(op.getValue());
-
-    // Interleaved (real, imag) pairs match [..., 2] row-major layout directly.
-    SmallVector<APFloat> floatValues;
-    for (auto complexVal : denseAttr.getValues<std::complex<APFloat>>()) {
-      floatValues.push_back(complexVal.real());
-      floatValues.push_back(complexVal.imag());
-    }
-
-    rewriter.replaceOpWithNewOp<mlir::stablehlo::ConstantOp>(
-        op, newType, DenseElementsAttr::get(newType, floatValues));
-    return success();
-  }
-};
-
-// ReshapeOp on a complex result type:
-//   1. Transpose trailing dim to front → [2, ...]
-//   2. Reshape the spatial dims only   → [2, new_d0, new_d1, ...]
-//   3. Transpose dim 0 back to trailing → [new_d0, new_d1, ..., 2]
-struct ReshapeComplexConversionPattern
-    : public OpConversionPattern<mlir::stablehlo::ReshapeOp> {
-  using OpConversionPattern<mlir::stablehlo::ReshapeOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(mlir::stablehlo::ReshapeOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto resultType = mlir::cast<RankedTensorType>(op.getResult().getType());
-    if (!mlir::isa<mlir::ComplexType>(resultType.getElementType())) {
-      return rewriter.notifyMatchFailure(op, "not a complex element type");
-    }
-
-    Location loc = op.getLoc();
-
-    // Step 1: transpose [..., 2] → [2, ...]
-    auto transposed =
-        transposeTrailingToLeading(loc, adaptor.getOperand(), rewriter);
-
-    // Step 2: reshape spatial dims, keeping leading '2' fixed.
-    // Target spatial shape comes from the converted result type [..., 2],
-    // which has the same trailing 2 and new spatial dims in front.
     auto newResultType = mlir::cast<RankedTensorType>(
-        getTypeConverter()->convertType(resultType));
-    // newResultType is [...new_spatial..., 2]; build [2, ...new_spatial...]
-    auto newResultShape = newResultType.getShape();
-    SmallVector<int64_t> midShape;
-    midShape.push_back(2);
-    for (size_t i = 0; i < newResultShape.size() - 1; ++i) {
-      midShape.push_back(newResultShape[i]);
+        this->getTypeConverter()->convertType(op.getResult().getType()));
+
+    if constexpr (std::is_same_v<OpTy, mlir::stablehlo::ConstantOp>) {
+      auto denseAttr = mlir::cast<DenseElementsAttr>(op.getValue());
+      SmallVector<APFloat> floatValues;
+      for (auto complexVal :
+           denseAttr.template getValues<std::complex<APFloat>>()) {
+        floatValues.push_back(complexVal.real());
+        floatValues.push_back(complexVal.imag());
+      }
+      rewriter.replaceOpWithNewOp<OpTy>(
+          op, newResultType,
+          DenseElementsAttr::get(newResultType, floatValues));
+    } else if constexpr (std::is_same_v<OpTy,
+                                        mlir::stablehlo::BroadcastInDimOp>) {
+      auto dims = op.getBroadcastDimensions();
+      SmallVector<int64_t> newDims(dims.begin(), dims.end());
+      newDims.push_back(newResultType.getRank() - 1);
+      rewriter.replaceOpWithNewOp<OpTy>(op, newResultType, adaptor.getOperand(),
+                                        rewriter.getDenseI64ArrayAttr(newDims));
+    } else if constexpr (std::is_same_v<OpTy, mlir::stablehlo::ReshapeOp>) {
+      // ReshapeOp: pure type swap
+      rewriter.replaceOpWithNewOp<OpTy>(op, newResultType,
+                                        adaptor.getOperand());
+    } else {
+      op.emitError("Unsupported operation: " + op.getName().getStringRef());
+      return failure();
     }
-    auto midType =
-        RankedTensorType::get(midShape, newResultType.getElementType());
-    auto reshaped =
-        rewriter.create<mlir::stablehlo::ReshapeOp>(loc, midType, transposed);
-
-    // Step 3: transpose dim 0 back to trailing → [...new_spatial..., 2]
-    auto result =
-        transposeLeadingToTrailing(loc, reshaped.getResult(), rewriter);
-    rewriter.replaceOp(op, result);
-    return success();
-  }
-};
-
-// BroadcastInDimOp on a complex result type:
-//   1. Transpose trailing dim to front on the operand → [2, ...]
-//   2. BroadcastInDim with dim 0 mapped to new result's leading dim 0,
-//      and all original dims shifted by +1              → [2,
-//      ...new_spatial...]
-//   3. Transpose dim 0 back to trailing                → [...new_spatial..., 2]
-struct BroadcastInDimComplexConversionPattern
-    : public OpConversionPattern<mlir::stablehlo::BroadcastInDimOp> {
-  using OpConversionPattern<
-      mlir::stablehlo::BroadcastInDimOp>::OpConversionPattern;
-
-  LogicalResult
-  matchAndRewrite(mlir::stablehlo::BroadcastInDimOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
-    auto resultType = mlir::cast<RankedTensorType>(op.getResult().getType());
-    if (!mlir::isa<mlir::ComplexType>(resultType.getElementType())) {
-      return rewriter.notifyMatchFailure(op, "not a complex element type");
-    }
-
-    Location loc = op.getLoc();
-
-    // Step 1: transpose operand [..., 2] → [2, ...]
-    auto transposedOperand =
-        transposeTrailingToLeading(loc, adaptor.getOperand(), rewriter);
-
-    // Step 2: broadcast into [2, ...new_spatial...].
-    // Original broadcast_dimensions map operand spatial dims to result spatial
-    // dims. After transposing, operand dim 0 is the '2' dim, and dims 1..N are
-    // the original spatial dims. The new result is [2, ...new_spatial...], so
-    // we map operand dim 0 → result dim 0, and each original dim d → result
-    // dim d+1.
-    auto newResultType = mlir::cast<RankedTensorType>(
-        getTypeConverter()->convertType(resultType));
-    // newResultType is [...new_spatial..., 2]; build [2, ...new_spatial...]
-    auto newResultShape = newResultType.getShape();
-    SmallVector<int64_t> broadcastResultShape;
-    broadcastResultShape.push_back(2);
-    for (size_t i = 0; i < newResultShape.size() - 1; ++i) {
-      broadcastResultShape.push_back(newResultShape[i]);
-    }
-    auto broadcastResultType = RankedTensorType::get(
-        broadcastResultShape, newResultType.getElementType());
-
-    auto dims = op.getBroadcastDimensions();
-    SmallVector<int64_t> newDims;
-    newDims.push_back(0); // operand dim 0 ('2') → result dim 0
-    for (auto d : dims) {
-      newDims.push_back(d + 1); // shift all original spatial dims by 1
-    }
-
-    auto broadcastOp = rewriter.create<mlir::stablehlo::BroadcastInDimOp>(
-        loc, broadcastResultType, transposedOperand,
-        rewriter.getDenseI64ArrayAttr(newDims));
-
-    // Step 3: transpose dim 0 back to trailing → [...new_spatial..., 2]
-    auto result =
-        transposeLeadingToTrailing(loc, broadcastOp.getResult(), rewriter);
-    rewriter.replaceOp(op, result);
     return success();
   }
 };
@@ -364,13 +265,14 @@ struct StableHLOComplexDataTypeConversionPass
         });
 
     RewritePatternSet patterns(&getContext());
-    patterns.add<ConstantComplexConversionPattern,
-                 StablehloComplexToDecomposedPattern,
-                 StablehloRealImagToDecomposedPattern<mlir::stablehlo::RealOp>,
-                 StablehloRealImagToDecomposedPattern<mlir::stablehlo::ImagOp>,
-                 ReshapeComplexConversionPattern,
-                 BroadcastInDimComplexConversionPattern>(typeConverter,
-                                                         &getContext());
+    patterns
+        .add<ComplexTypeConversionPattern<mlir::stablehlo::ConstantOp>,
+             ComplexTypeConversionPattern<mlir::stablehlo::ReshapeOp>,
+             ComplexTypeConversionPattern<mlir::stablehlo::BroadcastInDimOp>,
+             StablehloComplexToDecomposedPattern,
+             StablehloRealImagToDecomposedPattern<mlir::stablehlo::RealOp>,
+             StablehloRealImagToDecomposedPattern<mlir::stablehlo::ImagOp>>(
+            typeConverter, &getContext());
 
     populateFunctionOpInterfaceTypeConversionPattern<func::FuncOp>(
         patterns, typeConverter);
