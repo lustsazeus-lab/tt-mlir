@@ -17,7 +17,8 @@ def StableHLOComplexDataTypeConversionPass : Pass<"stablehlo-complex-data-type-c
     type tensor<...xcomplex<fN>> are converted to tensor<...x2xfN>, where the
     last dimension stores [real, imag] components.
 
-    Complex specific ops, such as stablehlo.complex, stablehlo.real, and stablehlo.imag transpose the trailing dimension to the front for tilize/ untilize performance.
+    Complex specific ops, such as stablehlo.complex, stablehlo.real, and stablehlo.imag transpose
+    the trailing dimension to the front for tilize/ untilize performance.
 
     Concretely, the pass handles:
       - stablehlo.complex -> stablehlo.reshape + stablehlo.concatenate + stablehlo.transpose
@@ -27,7 +28,8 @@ def StableHLOComplexDataTypeConversionPass : Pass<"stablehlo-complex-data-type-c
       - stablehlo.broadcast_in_dim with complex result type -> float-pair broadcast_in_dim
       - func signatures and return ops with complex types
 
-    This pass is intended to run after `stablehlo-complex-math-expander` (real-domain elementwise ops). To add support for elementwise ops with complex types, please register them in `stablehlo-complex-math-expander` pass.
+    This pass is intended to run after `stablehlo-complex-math-expander` (real-domain elementwise ops).
+    To add support for elementwise ops with complex types, please register them in `stablehlo-complex-math-expander` pass.
   }];
   let dependentDialects = ["mlir::func::FuncDialect",
                            "::mlir::stablehlo::StablehloDialect"];
