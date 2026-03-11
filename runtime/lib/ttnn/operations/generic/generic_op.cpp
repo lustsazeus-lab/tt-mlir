@@ -154,6 +154,7 @@ createKernelArgs(const ::tt::target::ttnn::KernelCoreArgs &args,
                  ProgramGlobalSemaphorePool &globalSemaphorePool) {
   auto size = args.args()->size();
   std::vector<uint32_t> coreArgs(size);
+  LOG_DEBUG("createKernelArgs: size={}", size);
   for (unsigned int i = 0; i < size; i++) {
     const auto *kernelArg = args.args()->Get(i);
     switch (kernelArg->arg_type()) {
@@ -199,6 +200,8 @@ createKernelArgs(const ::tt::target::ttnn::KernelCoreArgs &args,
       LOG_FATAL("Unknown kernel arg type");
     }
     }
+    LOG_DEBUG("  coreArgs[{}] = {} (arg_type={})", i, coreArgs[i],
+              static_cast<int>(kernelArg->arg_type()));
   }
   return coreArgs;
 }
@@ -414,6 +417,14 @@ void run(const ::tt::target::ttnn::GenericOp *op, ProgramContext &context) {
 
   for (unsigned int i = 0; i < op->additional_args()->size(); i++) {
     argRefs.push_back(op->additional_args()->Get(i));
+  }
+
+  // DEBUG: dump tensor addresses and additional_args info
+  LOG_DEBUG("generic_op: ioTensorsSize={}, additional_args={}, argRefs={}",
+            ioTensorsSize, op->additional_args()->size(), argRefs.size());
+  for (unsigned int i = 0; i < ioTensorsSize; i++) {
+    auto buf = ioTensors[i].buffer();
+    LOG_DEBUG("  io_tensor[{}]: address={}", i, buf ? buf->address() : 0);
   }
 
   std::shared_ptr<::tt::runtime::ProgramDescCache> programDescCache =

@@ -1906,7 +1906,10 @@ private:
 
 class D2MGetCBRewriter : public OpConversionPattern<d2m::GetCBOp> {
 public:
-  using OpConversionPattern<d2m::GetCBOp>::OpConversionPattern;
+  D2MGetCBRewriter(TypeConverter &typeConverter, MLIRContext *context,
+                   bool ttnnMode)
+      : OpConversionPattern<d2m::GetCBOp>(typeConverter, context),
+        ttnnMode(ttnnMode) {}
 
   LogicalResult
   matchAndRewrite(d2m::GetCBOp op, d2m::GetCBOpAdaptor adaptor,
@@ -1917,6 +1920,17 @@ public:
     // otherwise fall back to the port number (for standalone test funcs, etc.).
     int64_t operandIndex = op.getOperandIndex().value_or(op.getPort());
 
+    if (ttnnMode) {
+      // TTNN runtime needs kernel_arg_cb_buffer_index entries in the
+      // arg spec so the host-side program builder can configure CBs.
+      // Append the entry but use CBPortOp for the kernel code itself
+      // to avoid positional ordering issues.
+      func::FuncOp entry = op->getParentOfType<func::FuncOp>();
+      ArgAttr arg = rewriter.getAttr<ArgAttr>(ArgType::CBPort, operandIndex);
+      rewriter.modifyOpInPlace(
+          entry, [&]() { ArgSpecAttr::appendCompileTimeArg(entry, arg); });
+    }
+
     // Emit a direct CB port reference — the hardware CB index is the
     // operand index.  This avoids the fragile positional dependency on
     // compile-time arg append order.
@@ -1925,6 +1939,9 @@ public:
         rewriter.getI32IntegerAttr(static_cast<int32_t>(operandIndex)));
     return success();
   }
+
+private:
+  bool ttnnMode;
 };
 } // namespace
 
@@ -2265,7 +2282,7 @@ void populateD2MToTTKernelPatterns(
 
   patterns.add<ttkernel::D2MGetGlobalOperandRewriter>(typeConverter, ctx,
                                                       ttnnMode);
-  patterns.add<ttkernel::D2MGetCBRewriter>(typeConverter, ctx);
+  patterns.add<ttkernel::D2MGetCBRewriter>(typeConverter, ctx, ttnnMode);
   patterns.add<ttkernel::D2MDMAReadRewriter>(typeConverter, ctx, &associatedDMAWaits, &cbProducerConsumer);
   patterns.add<ttkernel::D2MDMAWriteRewriter>(typeConverter, ctx, &associatedDMAWaits, &cbProducerConsumer);
 

@@ -75,9 +75,11 @@ Value getOrCreateCB(GenericOp generic, Region &region, unsigned operandIndex,
 
   auto cbType = CBType::get(cbUnderlyingType);
 
-  unsigned port =
-      getNextAvailablePort(region, portCounters, generic.getOperation());
-  portCounters[generic.getOperation()] = port + 1;
+  // Use operandIndex as the port so that the CB hardware index always
+  // matches the generic's operand position.  This ensures ScheduleDMA
+  // and downstream passes see consistent CB-to-operand mappings
+  // regardless of get_cb creation order.
+  unsigned port = operandIndex;
 
   OpBuilder::InsertionGuard guard(rewriter);
   rewriter.setInsertionPointToStart(&region.front());

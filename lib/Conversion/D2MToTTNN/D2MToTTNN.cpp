@@ -479,24 +479,25 @@ public:
     }
 
     // Process additionalArgs: semaphores/tensors go to the GenericOp,
-    // hoisted CB allocs (MemRefType) override the corresponding CB.
+    // hoisted CB allocs override the corresponding CB.  Check the
+    // original (unconverted) operand for d2m.cb_for_operand since the
+    // alloc may have been converted to ttnn.empty (RankedTensorType).
     llvm::SmallVector<Value> additionalArgs;
     for (unsigned i = 0; i < op.getAdditionalArgs().size(); ++i) {
       auto operand = adaptor.getOperands()[ioSize + i];
       auto origOperand = op.getAdditionalArgs()[i];
-      if (mlir::isa<MemRefType>(operand.getType())) {
-        // Hoisted CB buffer — override the regular operand's CB if mapped.
-        if (auto cbForOp =
-                origOperand.getDefiningOp()
-                    ? origOperand.getDefiningOp()->getAttrOfType<IntegerAttr>(
-                          "d2m.cb_for_operand")
-                    : IntegerAttr()) {
-          unsigned idx = static_cast<unsigned>(cbForOp.getInt());
-          assert(idx < cbs.size() && "d2m.cb_for_operand out of range");
-          cbs[idx] = operand;
-        } else {
-          cbs.push_back(operand);
-        }
+      // Check for hoisted CB alloc by looking at the original operand's
+      // d2m.cb_for_operand attr, regardless of converted type.
+      if (auto cbForOp =
+              origOperand.getDefiningOp()
+                  ? origOperand.getDefiningOp()->getAttrOfType<IntegerAttr>(
+                        "d2m.cb_for_operand")
+                  : IntegerAttr()) {
+        unsigned idx = static_cast<unsigned>(cbForOp.getInt());
+        assert(idx < cbs.size() && "d2m.cb_for_operand out of range");
+        cbs[idx] = operand;
+      } else if (mlir::isa<MemRefType>(operand.getType())) {
+        cbs.push_back(operand);
       } else if (mlir::isa<ttnn::GlobalSemaphoreType>(operand.getType())) {
         additionalArgs.push_back(operand);
       } else if (mlir::isa<RankedTensorType>(operand.getType())) {
